@@ -1,9 +1,15 @@
-<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/1f16ad90-67db-4adb-bda0-0889e557d520" />
+<img width="1920" height="1080" alt="Arch Rice" src="screenshots/rice.png" />
 
 # 🗺️ Arch Rice — niri + waybar
 
 Конфиги Arch Linux на композиторе **niri** (scrollable-tiling Wayland) с панелью **waybar**,
 лаунчером **fuzzel** и терминалом **kitty**. Репозиторий лежит прямо в `~/.config`.
+
+## 📸 Скриншоты
+
+| Терминал + fastfetch | Лаунчер fuzzel |
+|---|---|
+| <img src="screenshots/rice.png" alt="Терминал с fastfetch" width="480"/> | <img src="screenshots/rice-launcher.png" alt="Fuzzel" width="480"/> |
 
 ---
 
@@ -12,12 +18,13 @@
 | Путь | Что это |
 |---|---|
 | `niri/` | Конфиг композитора niri (биндинги, анимации, layout) |
-| `waybar/` | Бар: `config` (модули), `style.css` (тема), `cava.sh`, `window_pill.py`, `scripts/` (меню питания) |
+| `waybar/` | Бар: `config` (модули), `style.css` (тема), `window_pill.py`, `scripts/` (меню и утилиты) |
 | `kitty/` | Терминал kitty |
 | `alacritty/` | Терминал alacritty (запасной) |
 | `fuzzel/` | Лаунчер приложений |
 | `mako/` | Уведомления |
-| `cava/` | Аудио-визуализатор + свои шейдеры и темы |
+| `cava/` | Аудио-визуализатор (запускается вручную, в waybar не подключён) + свои шейдеры и темы |
+| `screenshots/` | Скриншоты райса для README |
 | `fastfetch/` | Нейофetch + логотипы Arch |
 | `gtklock/` | Экран блокировки (config + стиль) |
 | `README.md` | Этот файл |
@@ -53,7 +60,7 @@
 | grim + slurp | Скриншоты | `pacman -S grim slurp` |
 | wl-clipboard | Буфер обмена | `pacman -S wl-clipboard` |
 | brightnessctl | Яркость | `pacman -S brightnessctl` |
-| cava | Аудио-визуализатор для бара | `pacman -S cava` |
+| cava | Аудио-визуализатор (опционально, в баре не используется) | `pacman -S cava` |
 | network-manager-applet | Апплет сети (+ nm-connection-editor) | `pacman -S network-manager-applet` |
 | blueman | Bluetooth-менеджер | `pacman -S blueman` |
 
