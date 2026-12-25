@@ -1,0 +1,937 @@
+#!/usr/bin/env python3
+"""Подключение к интернету — всплывающее окно GTK3 + gtk-layer-shell.
+
+Стиль повторяет окно истории буфера обмена (clipboard-ui).
+
+Возможности:
+  • список доступных Wi-Fi сетей с уровнем сигнала;
+  • клик по сети — подключение (пароль запрашивается прямо в окне);
+  • переключатель Wi-Fi;
+  • отключение от текущей сети;
+  • статус Ethernet и IP-адрес;
+  • Esc — закрыть, F5 / кнопка — обновить список.
+
+Запускается по клику на модуль «network» в waybar.
+"""
+
+import os
+import re
+import subprocess
+import sys
+import threading
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("GtkLayerShell", "0.1")
+from gi.repository import Gdk, Gio, GLib, Gtk, GtkLayerShell, Pango  # noqa: E402
+
+APP_ID = "org.dima.NetworkPopup"
+TEST_MODE = os.environ.get("NETWORK_UI_TEST") == "1"
+TOP_MARGIN = int(os.environ.get("NETWORK_UI_TOP_MARGIN", "44"))
+POLL_SECONDS = 6
+
+CSS = b"""
+window { background-color: transparent; }
+
+.panel {
+    background-color: rgba(43, 43, 43, 0.72);
+    border: 1px solid rgba(122, 162, 247, 0.45);
+    border-radius: 14px;
+    box-shadow: 0 10px 32px rgba(0, 0, 0, 0.55);
+    padding: 12px;
+}
+
+.header { margin-bottom: 8px; }
+
+.title-icon {
+    color: #7aa2f7;
+    font-size: 18px;
+    font-weight: bold;
+    font-family: 'JetBrainsMono Nerd Font Propo', 'Symbols Nerd Font', monospace;
+}
+
+.title {
+    color: #c0caf5;
+    font-size: 14px;
+    font-weight: bold;
+}
+
+.count {
+    color: #565f89;
+    font-size: 11px;
+}
+
+button.ghost {
+    background-image: none;
+    background-color: rgba(192, 202, 245, 0.08);
+    border: 1px solid rgba(192, 202, 245, 0.12);
+    border-radius: 8px;
+    color: #c0caf5;
+    padding: 3px 10px;
+    font-size: 11px;
+    box-shadow: none;
+    text-shadow: none;
+}
+button.ghost:hover {
+    background-color: rgba(122, 162, 247, 0.18);
+    border-color: rgba(122, 162, 247, 0.55);
+    color: #c0caf5;
+}
+
+.status-card {
+    background-color: rgba(41, 46, 66, 0.65);
+    border: 1px solid rgba(192, 202, 245, 0.10);
+    border-radius: 10px;
+    padding: 9px 11px;
+    margin-bottom: 8px;
+}
+.status-title { color: #c0caf5; font-size: 12px; font-weight: bold; }
+.status-sub { color: #565f89; font-size: 10px; margin-top: 2px; }
+.status-icon {
+    color: #7aa2f7;
+    font-size: 20px;
+    font-family: 'JetBrainsMono Nerd Font Propo', 'Symbols Nerd Font', monospace;
+}
+.status-icon.off { color: #565f89; }
+.status-icon.good { color: #a6e3a1; }
+
+switch {
+    background-color: rgba(192, 202, 245, 0.14);
+    border: 1px solid rgba(192, 202, 245, 0.18);
+    border-radius: 12px;
+    box-shadow: none;
+    min-width: 38px;
+    min-height: 20px;
+}
+switch:checked {
+    background-color: rgba(122, 162, 247, 0.85);
+    border-color: #7aa2f7;
+}
+switch slider {
+    background-color: #c0caf5;
+    border-radius: 10px;
+    min-width: 18px;
+    min-height: 18px;
+    box-shadow: none;
+}
+switch image { color: transparent; }
+
+entry.search {
+    background-image: none;
+    background-color: rgba(41, 46, 66, 0.9);
+    border: 1px solid rgba(122, 162, 247, 0.35);
+    border-radius: 9px;
+    color: #c0caf5;
+    caret-color: #7aa2f7;
+    padding: 7px 10px;
+    margin-bottom: 8px;
+    box-shadow: none;
+}
+entry.search:focus { border-color: #7aa2f7; }
+
+.password-box {
+    background-color: rgba(41, 46, 66, 0.85);
+    border: 1px solid rgba(122, 162, 247, 0.35);
+    border-radius: 10px;
+    padding: 8px;
+    margin-top: 8px;
+}
+.password-box .label { color: #7aa2f7; font-size: 11px; font-weight: bold; }
+
+button.connect {
+    background-image: none;
+    background-color: rgba(122, 162, 247, 0.85);
+    border: 1px solid #7aa2f7;
+    border-radius: 8px;
+    color: #1a1b26;
+    padding: 6px 12px;
+    font-size: 11px;
+    font-weight: bold;
+    box-shadow: none;
+    text-shadow: none;
+}
+button.connect:hover { background-color: #7dcfff; border-color: #7dcfff; }
+button.connect:disabled { background-color: rgba(192, 202, 245, 0.10); color: #565f89; border-color: transparent; }
+
+scrolledwindow { background: transparent; }
+scrolledwindow undershoot.top,
+scrolledwindow undershoot.bottom { background-image: none; }
+
+list {
+    background: transparent;
+    color: #c0caf5;
+}
+
+row.item {
+    background: transparent;
+    border-radius: 9px;
+    padding: 6px 8px;
+    margin: 1px 0;
+}
+row.item:hover { background-color: rgba(122, 162, 247, 0.10); }
+row.item:selected { background-color: rgba(40, 52, 87, 0.95); }
+row.item:selected .preview { color: #c0caf5; }
+row.item:selected .meta { color: #7aa2f7; }
+
+.net-icon {
+    color: #565f89;
+    font-size: 16px;
+    min-width: 24px;
+    font-family: 'JetBrainsMono Nerd Font Propo', 'Symbols Nerd Font', monospace;
+}
+.net-icon.active { color: #a6e3a1; }
+.preview { color: #c0caf5; font-size: 12px; }
+.meta { color: #565f89; font-size: 10px; margin-top: 2px; }
+
+.badge {
+    color: #1a1b26;
+    background-color: #a6e3a1;
+    border-radius: 7px;
+    padding: 1px 7px;
+    font-size: 9px;
+    font-weight: bold;
+}
+
+.empty {
+    color: #565f89;
+    font-size: 12px;
+    padding: 24px 8px;
+}
+
+.footer {
+    color: #565f89;
+    font-size: 10px;
+    margin-top: 8px;
+}
+"""
+
+
+def load_css():
+    provider = Gtk.CssProvider()
+    provider.load_from_data(CSS)
+    screen = Gdk.Screen.get_default()
+    if screen is not None:
+        Gtk.StyleContext.add_provider_for_screen(
+            screen,
+            provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+        )
+
+
+# --------------------------------------------------------------------------
+# nmcli-помощники
+# --------------------------------------------------------------------------
+def run(cmd, timeout=12):
+    """Выполнить команду, вернуть (rc, stdout, stderr)."""
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+            check=False,
+        )
+        return (
+            proc.returncode,
+            proc.stdout.decode("utf-8", "replace"),
+            proc.stderr.decode("utf-8", "replace"),
+        )
+    except FileNotFoundError:
+        return 127, "", "nmcli не найден"
+    except subprocess.TimeoutExpired:
+        return 124, "", "таймаут команды"
+
+
+def split_terse(line):
+    """Разбить строку nmcli -t, учитывая экранированные двоеточия."""
+    fields, buf, escaped = [], [], False
+    for ch in line:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif ch == ":":
+            fields.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    fields.append("".join(buf))
+    return fields
+
+
+def nmcli(*args, timeout=12):
+    return run(["nmcli", *args], timeout=timeout)
+
+
+def signal_icon(signal):
+    if signal >= 80:
+        return "\U000f0928"  # nf-md-wifi_strength_4
+    if signal >= 60:
+        return "\U000f0925"
+    if signal >= 40:
+        return "\U000f0922"
+    if signal >= 20:
+        return "\U000f091f"
+    return "\U000f092b"      # wifi_strength_0
+
+
+def wifi_enabled():
+    rc, out, _ = nmcli("-t", "-f", "WIFI", "general")
+    return rc == 0 and "enabled" in out.strip()
+
+
+def current_wifi():
+    """Активная Wi-Fi сеть: (ssid, signal, device) или None."""
+    rc, out, _ = nmcli(
+        "-t", "-f", "IN-USE,SSID,SIGNAL,DEVICE", "device", "wifi", "list"
+    )
+    if rc != 0:
+        return None
+    for line in out.splitlines():
+        parts = split_terse(line)
+        if len(parts) >= 4 and parts[0].strip() == "*":
+            ssid = parts[1].strip()
+            if not ssid:
+                continue
+            try:
+                sig = int(parts[2] or 0)
+            except ValueError:
+                sig = 0
+            return ssid, sig, parts[3].strip()
+    return None
+
+
+def active_connections():
+    """Список активных соединений: [{name, type, device, ip}]."""
+    rc, out, _ = nmcli(
+        "-t", "-f", "NAME,TYPE,DEVICE", "connection", "show", "--active"
+    )
+    result = []
+    if rc != 0:
+        return result
+    for line in out.splitlines():
+        parts = split_terse(line)
+        if len(parts) < 3:
+            continue
+        name, ctype, device = parts[0], parts[1], parts[2]
+        if ctype == "loopback" or not device:
+            continue
+        ip = ""
+        rc2, out2, _ = nmcli("-t", "-f", "IP4.ADDRESS", "device", "show", device)
+        if rc2 == 0:
+            for l2 in out2.splitlines():
+                if l2.startswith("IP4.ADDRESS"):
+                    val = l2.split(":", 1)[1] if ":" in l2 else ""
+                    ip = val.split("/")[0].strip()
+                    break
+        result.append({"name": name, "type": ctype, "device": device, "ip": ip})
+    return result
+
+
+def scan_wifi():
+    """Список сетей: [{ssid, signal, security, active}] без дублей."""
+    rc, out, _ = nmcli(
+        "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "device", "wifi", "list"
+    )
+    if rc != 0:
+        return []
+    seen = {}
+    for line in out.splitlines():
+        parts = split_terse(line)
+        if len(parts) < 4:
+            continue
+        active = parts[0].strip() == "*"
+        ssid = parts[1].strip()
+        if not ssid:
+            continue
+        try:
+            sig = int(parts[2] or 0)
+        except ValueError:
+            sig = 0
+        security = parts[3].strip()
+        if security in ("--", ""):
+            security = ""
+        prev = seen.get(ssid)
+        if prev is None or (active and not prev["active"]) or (
+            not prev["active"] and sig > prev["signal"]
+        ):
+            seen[ssid] = {
+                "ssid": ssid,
+                "signal": sig,
+                "security": security,
+                "active": active,
+            }
+    return sorted(
+        seen.values(),
+        key=lambda n: (not n["active"], -n["signal"]),
+    )
+
+
+def saved_connections():
+    rc, out, _ = nmcli("-t", "-f", "NAME", "connection", "show")
+    if rc != 0:
+        return set()
+    return {line.strip() for line in out.splitlines() if line.strip()}
+
+
+# --------------------------------------------------------------------------
+# Окно
+# --------------------------------------------------------------------------
+class NetworkWindow(Gtk.Window):
+    def __init__(self, app):
+        super().__init__(type=Gtk.WindowType.TOPLEVEL)
+        self.app = app
+        self._networks = []
+        self._rows = []
+        self._saved = set()
+        self._wifi_device = None
+        self._pending = None        # (ssid, security) во время ввода пароля
+        self._busy = False
+        self._poll_id = None
+
+        self.set_title("Сеть")
+        self.set_decorated(False)
+        self.set_resizable(False)
+        self.set_skip_taskbar_hint(True)
+        self.set_skip_pager_hint(True)
+        self.set_type_hint(Gdk.WindowTypeHint.DIALOG)
+        self.set_default_size(500, 560)
+        self.set_size_request(420, 400)
+
+        screen = self.get_screen()
+        visual = screen.get_rgba_visual()
+        if visual is not None:
+            self.set_visual(visual)
+        self.set_app_paintable(True)
+
+        GtkLayerShell.init_for_window(self)
+        GtkLayerShell.set_namespace(self, "network-popup")
+        GtkLayerShell.set_layer(self, GtkLayerShell.Layer.OVERLAY)
+        GtkLayerShell.set_exclusive_zone(self, -1)
+        GtkLayerShell.set_keyboard_mode(self, GtkLayerShell.KeyboardMode.EXCLUSIVE)
+        GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.TOP, True)
+        GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.RIGHT, True)
+        GtkLayerShell.set_margin(self, GtkLayerShell.Edge.TOP, TOP_MARGIN)
+        GtkLayerShell.set_margin(self, GtkLayerShell.Edge.RIGHT, 8)
+        self.connect("focus-out-event", self._on_focus_out)
+        self.connect("destroy", self._on_destroy)
+        self.connect("key-press-event", self._on_window_key)
+
+        self._build_ui()
+        self.refresh()
+
+        self._poll_id = GLib.timeout_add_seconds(POLL_SECONDS, self._on_poll)
+
+        if TEST_MODE:
+            GLib.timeout_add(900, app.quit)
+
+    # ------------------------------------------------------------------ UI
+    def _build_ui(self):
+        panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        panel.get_style_context().add_class("panel")
+
+        # Заголовок
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        header.get_style_context().add_class("header")
+
+        icon = Gtk.Label(label="\U000f05a9")  # nf-md-wifi
+        icon.get_style_context().add_class("title-icon")
+
+        title = Gtk.Label(label="Сеть", xalign=0)
+        title.get_style_context().add_class("title")
+
+        self.count_label = Gtk.Label(xalign=1)
+        self.count_label.get_style_context().add_class("count")
+
+        self.refresh_button = Gtk.Button(label="Обновить")
+        self.refresh_button.get_style_context().add_class("ghost")
+        self.refresh_button.set_relief(Gtk.ReliefStyle.NONE)
+        self.refresh_button.set_can_focus(False)
+        self.refresh_button.connect("clicked", lambda *_: self.rescan())
+
+        header.pack_start(icon, False, False, 0)
+        header.pack_start(title, False, False, 0)
+        header.pack_start(self.count_label, True, True, 0)
+        header.pack_start(self.refresh_button, False, False, 0)
+
+        # Статус-карточка
+        card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        card.get_style_context().add_class("status-card")
+
+        self.status_icon = Gtk.Label(label="\uf127")
+        self.status_icon.get_style_context().add_class("status-icon")
+        self.status_icon.get_style_context().add_class("off")
+
+        status_text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.status_title = Gtk.Label(label="Проверка…", xalign=0)
+        self.status_title.get_style_context().add_class("status-title")
+        self.status_sub = Gtk.Label(label="", xalign=0)
+        self.status_sub.get_style_context().add_class("status-sub")
+        status_text.pack_start(self.status_title, False, False, 0)
+        status_text.pack_start(self.status_sub, False, False, 0)
+
+        self.wifi_switch = Gtk.Switch()
+        self.wifi_switch.set_valign(Gtk.Align.CENTER)
+        self.wifi_switch.set_can_focus(False)
+        self.wifi_switch.connect("state-set", self._on_wifi_switch)
+
+        card.pack_start(self.status_icon, False, False, 0)
+        card.pack_start(status_text, True, True, 0)
+        card.pack_start(self.wifi_switch, False, False, 0)
+
+        # Список сетей
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scrolled.set_shadow_type(Gtk.ShadowType.NONE)
+        scrolled.set_min_content_height(250)
+        scrolled.set_overlay_scrolling(True)
+
+        self.listbox = Gtk.ListBox()
+        self.listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.listbox.set_activate_on_single_click(True)
+        self.listbox.connect("row-activated", self._on_row_activated)
+        scrolled.add(self.listbox)
+
+        # Форма пароля (скрыта по умолчанию)
+        self.password_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.password_box.get_style_context().add_class("password-box")
+        self.password_label = Gtk.Label(xalign=0)
+        self.password_label.get_style_context().add_class("label")
+        self.password_entry = Gtk.Entry()
+        self.password_entry.set_visibility(False)
+        self.password_entry.set_input_purpose(Gtk.InputPurpose.PASSWORD)
+        self.password_entry.get_style_context().add_class("search")
+        self.password_entry.connect("activate", lambda *_: self._submit_password())
+        self.password_entry.connect("key-press-event", self._on_entry_key)
+
+        password_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.connect_button = Gtk.Button(label="Подключиться")
+        self.connect_button.get_style_context().add_class("connect")
+        self.connect_button.set_relief(Gtk.ReliefStyle.NONE)
+        self.connect_button.connect("clicked", lambda *_: self._submit_password())
+        cancel_button = Gtk.Button(label="Отмена")
+        cancel_button.get_style_context().add_class("ghost")
+        cancel_button.set_relief(Gtk.ReliefStyle.NONE)
+        cancel_button.connect("clicked", lambda *_: self._hide_password())
+        password_actions.pack_start(cancel_button, False, False, 0)
+        password_actions.pack_end(self.connect_button, False, False, 0)
+
+        self.password_box.pack_start(self.password_label, False, False, 0)
+        self.password_box.pack_start(self.password_entry, False, False, 0)
+        self.password_box.pack_start(password_actions, False, False, 0)
+
+        footer = Gtk.Label(
+            label="Клик — подключиться · Esc — закрыть · F5 — обновить",
+            xalign=0,
+        )
+        footer.get_style_context().add_class("footer")
+
+        panel.pack_start(header, False, False, 0)
+        panel.pack_start(card, False, False, 0)
+        panel.pack_start(scrolled, True, True, 0)
+        panel.pack_start(self.password_box, False, False, 0)
+        panel.pack_start(footer, False, False, 0)
+
+        self.add(panel)
+
+    # -------------------------------------------------------------- данные
+    def refresh(self):
+        if self._busy:
+            return
+        self._busy = True
+        threading.Thread(target=self._gather, daemon=True).start()
+
+    def _gather(self):
+        data = {
+            "wifi": wifi_enabled(),
+            "current": current_wifi(),
+            "active": active_connections(),
+            "networks": scan_wifi(),
+            "saved": saved_connections(),
+        }
+        GLib.idle_add(self._apply, data)
+
+    def _apply(self, data):
+        self._busy = False
+        if not self.get_realized():
+            return
+
+        self.wifi_switch.handler_block_by_func(self._on_wifi_switch)
+        self.wifi_switch.set_active(bool(data["wifi"]))
+        self.wifi_switch.handler_unblock_by_func(self._on_wifi_switch)
+
+        current = data["current"]
+        self._wifi_device = current[2] if current else None
+        ethernet = next(
+            (a for a in data["active"] if a["type"] == "802-3-ethernet"), None
+        )
+        active_any = data["active"]
+
+        ctx = self.status_icon.get_style_context()
+        for cls in ("off", "good"):
+            ctx.remove_class(cls)
+
+        if current:
+            self.status_title.set_text(f"Wi-Fi · {current[0]}")
+            ssid_ip = next(
+                (a for a in active_any if a["type"] == "802-11-wireless"), None
+            )
+            parts = [f"сигнал {current[1]}%"]
+            if ssid_ip and ssid_ip["ip"]:
+                parts.append(ssid_ip["ip"])
+            self.status_sub.set_text(" · ".join(parts))
+            self.status_icon.set_text(signal_icon(current[1]))
+            ctx.add_class("good")
+        elif ethernet:
+            self.status_title.set_text(f"Ethernet · {ethernet['name']}")
+            self.status_sub.set_text(
+                ethernet["ip"] or "подключено"
+            )
+            self.status_icon.set_text("\uef44")
+            ctx.add_class("good")
+        elif active_any:
+            conn = active_any[0]
+            self.status_title.set_text(conn["name"])
+            self.status_sub.set_text(conn["ip"] or conn["device"])
+            self.status_icon.set_text("\uf0c1")
+            ctx.add_class("good")
+        elif not data["wifi"]:
+            self.status_title.set_text("Wi-Fi выключен")
+            self.status_sub.set_text("Нет подключения к интернету")
+            self.status_icon.set_text("\uf127")
+            ctx.add_class("off")
+        else:
+            self.status_title.set_text("Нет подключения")
+            self.status_sub.set_text("Выберите сеть из списка ниже")
+            self.status_icon.set_text("\uf127")
+            ctx.add_class("off")
+
+        self._networks = data["networks"] if data["wifi"] else []
+        self._saved = data["saved"]
+        self._refill(keep_selection=True)
+
+    def _refill(self, keep_selection=False):
+        selected_ssid = None
+        if keep_selection:
+            sel = self._selected_network()
+            if sel is not None:
+                selected_ssid = sel["ssid"]
+
+        for row in list(self._rows):
+            row.destroy()
+        self._rows = []
+
+        if not self._networks:
+            row = Gtk.ListBoxRow()
+            row.set_selectable(False)
+            row.set_activatable(False)
+            label = Gtk.Label(
+                label=(
+                    "Поиск сетей…"
+                    if self.wifi_switch.get_active()
+                    else "Wi-Fi выключен"
+                ),
+                xalign=0.5,
+            )
+            label.get_style_context().add_class("empty")
+            row.add(label)
+            row.show_all()
+            self.listbox.add(row)
+            self._rows = [row]
+            self.count_label.set_text("")
+            return
+
+        for net in self._networks:
+            row = self._make_row(net)
+            self.listbox.add(row)
+            self._rows.append(row)
+        self.listbox.show_all()
+
+        self.count_label.set_text(f"{len(self._networks)} сетей")
+
+        restore = None
+        if selected_ssid:
+            for row in self._rows:
+                net = getattr(row, "_network", None)
+                if net and net["ssid"] == selected_ssid:
+                    restore = row
+                    break
+        if restore is None:
+            active_row = next(
+                (
+                    r
+                    for r in self._rows
+                    if getattr(r, "_network", None)
+                    and r._network["active"]
+                ),
+                None,
+            )
+            restore = active_row
+        if restore is not None:
+            self.listbox.select_row(restore)
+
+    def _make_row(self, net):
+        row = Gtk.ListBoxRow()
+        row.get_style_context().add_class("item")
+        row._network = net
+
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+
+        net_icon = Gtk.Label(label=signal_icon(net["signal"]))
+        net_icon.get_style_context().add_class("net-icon")
+        if net["active"]:
+            net_icon.get_style_context().add_class("active")
+
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        text.set_valign(Gtk.Align.CENTER)
+
+        name_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        name = Gtk.Label(label=net["ssid"], xalign=0)
+        name.set_ellipsize(Pango.EllipsizeMode.END)
+        name.set_single_line_mode(True)
+        name.set_max_width_chars(48)
+        name.get_style_context().add_class("preview")
+        name_row.pack_start(name, False, False, 0)
+
+        if net["active"]:
+            badge = Gtk.Label(label="подключено")
+            badge.get_style_context().add_class("badge")
+            badge.set_valign(Gtk.Align.CENTER)
+            name_row.pack_start(badge, False, False, 0)
+        elif net["ssid"] in self._saved:
+            saved_mark = Gtk.Label(label="\uf023")
+            saved_mark.get_style_context().add_class("meta")
+            name_row.pack_start(saved_mark, False, False, 0)
+        elif net["security"]:
+            lock = Gtk.Label(label="\uf023")
+            lock.get_style_context().add_class("meta")
+            name_row.pack_start(lock, False, False, 0)
+
+        meta_bits = [f"{net['signal']}%"]
+        if net["security"]:
+            meta_bits.append(net["security"])
+        meta = Gtk.Label(label=" · ".join(meta_bits), xalign=0)
+        meta.get_style_context().add_class("meta")
+
+        text.pack_start(name_row, False, False, 0)
+        text.pack_start(meta, False, False, 0)
+
+        box.pack_start(net_icon, False, False, 0)
+        box.pack_start(text, True, True, 0)
+        row.add(box)
+
+        if net["active"]:
+            row.set_tooltip_text("Нажмите, чтобы отключиться")
+        elif net["ssid"] in self._saved:
+            row.set_tooltip_text("Нажмите, чтобы подключиться (сохранённая сеть)")
+        elif net["security"]:
+            row.set_tooltip_text("Нажмите, чтобы ввести пароль")
+        else:
+            row.set_tooltip_text("Открытая сеть — нажмите, чтобы подключиться")
+        return row
+
+    # ------------------------------------------------------------ действия
+    def _selected_network(self):
+        row = self.listbox.get_selected_row()
+        return getattr(row, "_network", None) if row is not None else None
+
+    def _on_row_activated(self, _listbox, row):
+        net = getattr(row, "_network", None)
+        if net is not None:
+            self._choose(net)
+
+    def _choose(self, net):
+        if net["active"]:
+            self._disconnect(net["ssid"])
+            return
+
+        if net["ssid"] in self._saved or not net["security"]:
+            self._connect(net["ssid"], None)
+            return
+
+        self._pending = net
+        self.password_label.set_text(f"Пароль для «{net['ssid']}»")
+        self.password_entry.set_text("")
+        self.password_entry.set_placeholder_text("Введите пароль…")
+        self.password_box.show_all()
+        self.password_entry.grab_focus()
+
+        def focus_entry():
+            self.password_entry.grab_focus()
+            return False
+
+        GLib.timeout_add(60, focus_entry)
+
+    def _submit_password(self):
+        if self._pending is None:
+            return
+        password = self.password_entry.get_text()
+        if not password:
+            self.password_entry.grab_focus()
+            return
+        net = self._pending
+        self._hide_password()
+        self._connect(net["ssid"], password)
+
+    def _hide_password(self):
+        self._pending = None
+        self.password_entry.set_text("")
+        self.password_box.hide()
+
+    def _connect(self, ssid, password):
+        self._run_action(
+            self._cmd_connect(ssid, password),
+            f"Подключение к «{ssid}»…",
+        )
+
+    @staticmethod
+    def _cmd_connect(ssid, password):
+        cmd = ["nmcli", "device", "wifi", "connect", ssid]
+        if password is not None:
+            cmd += ["password", password]
+        return cmd
+
+    def _disconnect(self, ssid):
+        if self._wifi_device:
+            cmd = ["nmcli", "device", "disconnect", self._wifi_device]
+        else:
+            cmd = ["nmcli", "connection", "down", "id", ssid]
+        self._run_action(cmd, f"Отключение от «{ssid}»…")
+
+    def _run_action(self, cmd, message):
+        if self._busy:
+            return
+        self._busy = True
+        self.status_title.set_text(message)
+        self.status_sub.set_text("")
+        threading.Thread(
+            target=self._action_worker, args=(cmd,), daemon=True
+        ).start()
+
+    def _action_worker(self, cmd):
+        rc, out, err = run(cmd, timeout=45)
+        GLib.idle_add(self._action_done, rc, out, err)
+
+    def _action_done(self, rc, out, err):
+        self._busy = False
+        if not self.get_realized():
+            return
+        if rc != 0:
+            message = (err or out or "не удалось подключиться").strip()
+            message = message.splitlines()[-1] if message else "ошибка"
+            self.status_title.set_text("Не удалось подключиться")
+            self.status_sub.set_text(message)
+        self.refresh()
+
+    def _on_wifi_switch(self, _switch, state):
+        value = "on" if state else "off"
+        if not self._busy:
+            self._busy = True
+            self.status_title.set_text(
+                "Включение Wi-Fi…" if state else "Выключение Wi-Fi…"
+            )
+            self.status_sub.set_text("")
+            threading.Thread(
+                target=self._radio_worker, args=(value,), daemon=True
+            ).start()
+        return False
+
+    def _radio_worker(self, value):
+        rc, out, err = run(["nmcli", "radio", "wifi", value], timeout=20)
+        GLib.idle_add(self._radio_done, rc, out, err)
+
+    def _radio_done(self, rc, out, err):
+        self._busy = False
+        if rc != 0:
+            self.status_sub.set_text((err or out).strip())
+        GLib.timeout_add(400, self._refresh_after_radio)
+        return False
+
+    def _refresh_after_radio(self):
+        self.refresh()
+        return False
+
+    def rescan(self):
+        if self._busy:
+            return
+        self.count_label.set_text("сканирование…")
+        threading.Thread(target=self._rescan_worker, daemon=True).start()
+
+    def _rescan_worker(self):
+        run(["nmcli", "device", "wifi", "rescan"], timeout=20)
+        GLib.idle_add(self._rescan_done)
+
+    def _rescan_done(self):
+        self.refresh()
+        return False
+
+    def _on_poll(self):
+        if self.get_visible() and not self._busy and self._pending is None:
+            self._busy = True
+            threading.Thread(target=self._gather, daemon=True).start()
+        return True
+
+    # ------------------------------------------------------------ клавиши
+    def _on_entry_key(self, _widget, event):
+        if event.keyval == Gdk.KEY_Escape:
+            self._hide_password()
+            return True
+        return False
+
+    def _on_window_key(self, _widget, event):
+        if event.keyval == Gdk.KEY_Escape:
+            self.destroy()
+            return True
+        if event.keyval == Gdk.KEY_F5:
+            self.rescan()
+            return True
+        return False
+
+    def _on_focus_out(self, _widget, _event):
+        GLib.timeout_add(120, self._maybe_close_on_focus_out)
+        return False
+
+    def _maybe_close_on_focus_out(self):
+        if self._pending is not None:
+            return False
+        if not self.is_active():
+            self.destroy()
+        return False
+
+    # ------------------------------------------------------------- жизнь
+    def _on_destroy(self, _widget):
+        if self._poll_id is not None:
+            GLib.source_remove(self._poll_id)
+            self._poll_id = None
+        self.app.window = None
+        GLib.idle_add(self.app.quit)
+
+
+class NetworkApp(Gtk.Application):
+    def __init__(self):
+        super().__init__(
+            application_id=APP_ID,
+            flags=Gio.ApplicationFlags.FLAGS_NONE,
+        )
+        self.window = None
+
+    def do_activate(self):
+        load_css()
+        if self.window is None:
+            self.window = NetworkWindow(self)
+            self.add_window(self.window)
+        self.window.show_all()
+        self.window.password_box.hide()
+        self.window.present()
+
+
+def main():
+    app = NetworkApp()
+    return app.run(sys.argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

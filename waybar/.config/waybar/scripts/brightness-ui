@@ -1,0 +1,689 @@
+#!/usr/bin/env python3
+"""Яркость и комфорт для глаз — всплывающее окно GTK3 + gtk-layer-shell.
+
+Открывается по клику на модуль «backlight» в waybar.
+
+Возможности:
+  • ползунок яркости подсветки (brightnessctl) и быстрые кнопки;
+  • режим комфорта для глаз: тёплый оттенок экрана через nightlight
+    (wlr-gamma-control), с регулировкой цветовой температуры;
+  • Esc — закрыть.
+"""
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("GtkLayerShell", "0.1")
+from gi.repository import Gdk, Gio, GLib, Gtk, GtkLayerShell  # noqa: E402
+
+APP_ID = "org.dima.BrightnessPopup"
+TEST_MODE = os.environ.get("BRIGHTNESS_UI_TEST") == "1"
+TOP_MARGIN = int(os.environ.get("BRIGHTNESS_UI_TOP_MARGIN", "44"))
+POLL_SECONDS = 3
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+NIGHTLIGHT = os.path.join(SCRIPT_DIR, "nightlight")
+CACHE_DIR = os.path.join(
+    os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")), "waybar"
+)
+STATE_FILE = os.path.join(CACHE_DIR, "eye-comfort.json")
+PID_FILE = os.path.join(CACHE_DIR, "nightlight.pid")
+
+MIN_TEMP = 3000
+MAX_TEMP = 6500
+DEFAULT_TEMP = 5000
+DEFAULT_WARMTH = round((MAX_TEMP - DEFAULT_TEMP) / (MAX_TEMP - MIN_TEMP) * 100)
+
+# Все запуски/остановки nightlight выполняются по очереди.
+_COMFORT_LOCK = threading.Lock()
+
+CSS = b"""
+window { background-color: transparent; }
+
+.panel {
+    background-color: rgba(26, 27, 38, 0.97);
+    border: 1px solid rgba(122, 162, 247, 0.55);
+    border-radius: 14px;
+    box-shadow: 0 10px 32px rgba(0, 0, 0, 0.55);
+    padding: 12px;
+}
+
+.header { margin-bottom: 6px; }
+.title-icon {
+    color: #7aa2f7;
+    font-size: 18px;
+    font-weight: bold;
+    font-family: 'JetBrainsMono Nerd Font Propo', 'Symbols Nerd Font', monospace;
+}
+.title { color: #c0caf5; font-size: 14px; font-weight: bold; }
+
+.section {
+    background-color: rgba(41, 46, 66, 0.55);
+    border: 1px solid rgba(192, 202, 245, 0.10);
+    border-radius: 12px;
+    padding: 9px 10px;
+    margin-top: 8px;
+}
+.section-title { color: #7aa2f7; font-size: 12px; font-weight: bold; }
+
+.brightness-value {
+    color: #c0caf5;
+    font-size: 20px;
+    font-weight: bold;
+    min-width: 60px;
+}
+.hint { color: #565f89; font-size: 10px; }
+.subtitle { color: #565f89; font-size: 10px; margin-top: 1px; }
+
+scale { background: transparent; }
+scale trough {
+    background-color: rgba(192, 202, 245, 0.14);
+    border-radius: 6px;
+    min-height: 8px;
+}
+scale highlight {
+    background-image: linear-gradient(90deg, #7aa2f7, #7dcfff);
+    border-radius: 6px;
+}
+scale slider {
+    background-color: #c0caf5;
+    border: 1px solid rgba(26, 27, 38, 0.8);
+    border-radius: 50%;
+    min-width: 14px;
+    min-height: 14px;
+    margin: -4px 0;
+    box-shadow: 0 0 4px rgba(122, 162, 247, 0.7);
+}
+#comfort-scale trough {
+    background-color: rgba(192, 202, 245, 0.14);
+}
+#comfort-scale highlight {
+    background-image: linear-gradient(90deg, #7dcfff, #f9e2af, #f2555a);
+}
+
+button.ghost {
+    background-image: none;
+    background-color: rgba(192, 202, 245, 0.08);
+    border: 1px solid rgba(192, 202, 245, 0.12);
+    border-radius: 8px;
+    color: #c0caf5;
+    padding: 4px 0;
+    font-size: 11px;
+    box-shadow: none;
+    text-shadow: none;
+}
+button.ghost:hover {
+    background-color: rgba(122, 162, 247, 0.20);
+    border-color: rgba(122, 162, 247, 0.55);
+}
+button.ghost.active {
+    background-color: rgba(122, 162, 247, 0.85);
+    border-color: #7aa2f7;
+    color: #1a1b26;
+}
+
+switch {
+    background-color: rgba(192, 202, 245, 0.14);
+    border: 1px solid rgba(192, 202, 245, 0.18);
+    border-radius: 12px;
+    box-shadow: none;
+    min-width: 38px;
+    min-height: 20px;
+}
+switch:checked {
+    background-color: rgba(249, 226, 175, 0.90);
+    border-color: #f9e2af;
+}
+switch slider {
+    background-color: #c0caf5;
+    border-radius: 10px;
+    min-width: 18px;
+    min-height: 18px;
+    box-shadow: none;
+}
+switch image { color: transparent; }
+switch:disabled { opacity: 0.5; }
+
+.footer { color: #565f89; font-size: 10px; margin-top: 8px; }
+"""
+
+
+def load_css():
+    provider = Gtk.CssProvider()
+    provider.load_from_data(CSS)
+    screen = Gdk.Screen.get_default()
+    if screen is not None:
+        Gtk.StyleContext.add_provider_for_screen(
+            screen,
+            provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+        )
+
+
+# --------------------------------------------------------------------------
+# яркость
+# --------------------------------------------------------------------------
+def read_brightness():
+    try:
+        proc = subprocess.run(
+            ["brightnessctl", "-m"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=4,
+            check=False,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    out = proc.stdout.decode("utf-8", "replace").strip()
+    line = out.splitlines()[0] if out else ""
+    parts = line.split(",")
+    if len(parts) < 4:
+        return None
+    try:
+        return int(parts[3].rstrip("%"))
+    except ValueError:
+        return None
+
+
+def set_brightness(value):
+    try:
+        subprocess.run(
+            ["brightnessctl", "-q", "set", f"{int(value)}%"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=4,
+            check=False,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        pass
+
+
+# --------------------------------------------------------------------------
+# режим комфорта (nightlight)
+# --------------------------------------------------------------------------
+def load_state():
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        temp = int(data.get("temperature", DEFAULT_TEMP))
+        return max(MIN_TEMP, min(MAX_TEMP, temp))
+    except (OSError, ValueError, TypeError):
+        return DEFAULT_TEMP
+
+
+def save_state(temperature):
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        with open(STATE_FILE, "w", encoding="utf-8") as fh:
+            json.dump({"temperature": int(temperature)}, fh)
+    except OSError:
+        pass
+
+
+def _read_pid():
+    try:
+        with open(PID_FILE, "r", encoding="utf-8") as fh:
+            return int(fh.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _nightlight_pids():
+    """Все живые процессы нашего nightlight (в т.ч. забытые из-за гонок)."""
+    pids = []
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return pids
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/cmdline", "rb") as fh:
+                args = fh.read().split(b"\0")
+        except OSError:
+            continue
+        if args and args[0].decode("utf-8", "replace") == NIGHTLIGHT:
+            pids.append(int(entry))
+    return pids
+
+
+def comfort_running():
+    return bool(_nightlight_pids())
+
+
+def start_comfort(temperature):
+    stop_comfort()
+    if not os.path.exists(NIGHTLIGHT):
+        return None
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        proc = subprocess.Popen(
+            [NIGHTLIGHT, str(int(temperature))],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+        with open(PID_FILE, "w", encoding="utf-8") as fh:
+            fh.write(str(proc.pid))
+        return proc
+    except OSError:
+        return None
+
+
+def stop_comfort():
+    pids = set(_nightlight_pids())
+    pid = _read_pid()
+    if pid is not None:
+        pids.add(pid)
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+    for _ in range(50):
+        if not _nightlight_pids():
+            break
+        time.sleep(0.02)
+    # На всякий случай добиваем оставшиеся.
+    for pid in _nightlight_pids():
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    try:
+        os.unlink(PID_FILE)
+    except OSError:
+        pass
+
+
+# --------------------------------------------------------------------------
+# Окно
+# --------------------------------------------------------------------------
+class BrightnessWindow(Gtk.Window):
+    def __init__(self, app):
+        super().__init__(type=Gtk.WindowType.TOPLEVEL)
+        self.app = app
+        self._poll_id = None
+        self._apply_id = None
+        self._suppress_scale = False
+        self._suppress_comfort = False
+        self._dragging = False
+        self._pending_brightness = None
+        self._comfort_restart_id = None
+        self._temperature = load_state()
+        self._comfort_enabled = comfort_running()
+
+        self.set_title("Яркость")
+        self.set_decorated(False)
+        self.set_resizable(False)
+        self.set_skip_taskbar_hint(True)
+        self.set_skip_pager_hint(True)
+        self.set_type_hint(Gdk.WindowTypeHint.DIALOG)
+        self.set_size_request(380, -1)
+
+        screen = self.get_screen()
+        visual = screen.get_rgba_visual()
+        if visual is not None:
+            self.set_visual(visual)
+        self.set_app_paintable(True)
+
+        GtkLayerShell.init_for_window(self)
+        GtkLayerShell.set_namespace(self, "brightness-popup")
+        GtkLayerShell.set_layer(self, GtkLayerShell.Layer.OVERLAY)
+        GtkLayerShell.set_exclusive_zone(self, -1)
+        GtkLayerShell.set_keyboard_mode(self, GtkLayerShell.KeyboardMode.EXCLUSIVE)
+        GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.TOP, True)
+        GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.RIGHT, True)
+        GtkLayerShell.set_margin(self, GtkLayerShell.Edge.TOP, TOP_MARGIN)
+        GtkLayerShell.set_margin(self, GtkLayerShell.Edge.RIGHT, 8)
+
+        self.connect("focus-out-event", self._on_focus_out)
+        self.connect("destroy", self._on_destroy)
+        self.connect("key-press-event", self._on_window_key)
+
+        self._build_ui()
+        self._sync_brightness()
+        self._sync_comfort()
+
+        self._poll_id = GLib.timeout_add_seconds(POLL_SECONDS, self._on_poll)
+
+        if TEST_MODE:
+            GLib.timeout_add(900, app.quit)
+
+    # ------------------------------------------------------------------ UI
+    def _build_ui(self):
+        panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        panel.get_style_context().add_class("panel")
+
+        # Заголовок
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        header.get_style_context().add_class("header")
+        icon = Gtk.Label(label="\U000f00de")  # nf-md-brightness_6
+        icon.get_style_context().add_class("title-icon")
+        title = Gtk.Label(label="Яркость", xalign=0)
+        title.get_style_context().add_class("title")
+        header.pack_start(icon, False, False, 0)
+        header.pack_start(title, False, False, 0)
+
+        # --- Яркость ---
+        bright = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        bright.get_style_context().add_class("section")
+
+        bright_head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        bright_title = Gtk.Label(label="Подсветка", xalign=0)
+        bright_title.get_style_context().add_class("section-title")
+        self.brightness_label = Gtk.Label(label="—", xalign=1)
+        self.brightness_label.get_style_context().add_class("brightness-value")
+        bright_head.pack_start(bright_title, False, False, 0)
+        bright_head.pack_start(Gtk.Box(), True, True, 0)
+        bright_head.pack_start(self.brightness_label, False, False, 0)
+
+        self.brightness_scale = Gtk.Scale.new_with_range(
+            Gtk.Orientation.HORIZONTAL, 1, 100, 1
+        )
+        self.brightness_scale.set_draw_value(False)
+        self.brightness_scale.set_can_focus(False)
+        self.brightness_scale.set_increments(1, 5)
+        self.brightness_scale.connect("value-changed", self._on_brightness_changed)
+        self.brightness_scale.connect("button-press-event", self._on_scale_press)
+        self.brightness_scale.connect("button-release-event", self._on_scale_release)
+
+        presets = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self._preset_buttons = []
+        for value in (25, 50, 75, 100):
+            btn = Gtk.Button(label=f"{value}%")
+            btn.get_style_context().add_class("ghost")
+            btn.set_relief(Gtk.ReliefStyle.NONE)
+            btn.set_can_focus(False)
+            btn.connect("clicked", self._on_preset, value)
+            presets.pack_start(btn, True, True, 0)
+            self._preset_buttons.append(btn)
+
+        bright.pack_start(bright_head, False, False, 0)
+        bright.pack_start(self.brightness_scale, False, False, 0)
+        bright.pack_start(presets, False, False, 0)
+
+        # --- Комфорт для глаз ---
+        comfort = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        comfort.get_style_context().add_class("section")
+
+        comfort_head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        warm_icon = Gtk.Label(label="\uf185")  # sun
+        warm_icon.get_style_context().add_class("title-icon")
+
+        comfort_text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        comfort_title = Gtk.Label(label="Комфорт для глаз", xalign=0)
+        comfort_title.get_style_context().add_class("section-title")
+        self.comfort_subtitle = Gtk.Label(label="Выключен", xalign=0)
+        self.comfort_subtitle.get_style_context().add_class("subtitle")
+        comfort_text.pack_start(comfort_title, False, False, 0)
+        comfort_text.pack_start(self.comfort_subtitle, False, False, 0)
+
+        self.comfort_switch = Gtk.Switch()
+        self.comfort_switch.set_valign(Gtk.Align.CENTER)
+        self.comfort_switch.set_can_focus(False)
+        self.comfort_switch.connect("state-set", self._on_comfort_switch)
+
+        comfort_head.pack_start(warm_icon, False, False, 0)
+        comfort_head.pack_start(comfort_text, True, True, 0)
+        comfort_head.pack_start(self.comfort_switch, False, False, 0)
+
+        temp_head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        temp_title = Gtk.Label(label="Теплота", xalign=0)
+        temp_title.get_style_context().add_class("hint")
+        self.temp_label = Gtk.Label(label="", xalign=1)
+        self.temp_label.get_style_context().add_class("volume-value")
+        temp_head.pack_start(temp_title, False, False, 0)
+        temp_head.pack_start(Gtk.Box(), True, True, 0)
+        temp_head.pack_start(self.temp_label, False, False, 0)
+
+        self.comfort_scale = Gtk.Scale.new_with_range(
+            Gtk.Orientation.HORIZONTAL, 0, 100, 1
+        )
+        self.comfort_scale.set_name("comfort-scale")
+        self.comfort_scale.set_draw_value(False)
+        self.comfort_scale.set_can_focus(False)
+        self.comfort_scale.set_increments(1, 5)
+        self.comfort_scale.connect("value-changed", self._on_comfort_changed)
+
+        comfort.pack_start(comfort_head, False, False, 0)
+        comfort.pack_start(temp_head, False, False, 0)
+        comfort.pack_start(self.comfort_scale, False, False, 0)
+
+        footer = Gtk.Label(
+            label="Тяните ползунок · Esc — закрыть",
+            xalign=0,
+        )
+        footer.get_style_context().add_class("footer")
+
+        panel.pack_start(header, False, False, 0)
+        panel.pack_start(bright, False, False, 0)
+        panel.pack_start(comfort, False, False, 0)
+        panel.pack_start(footer, False, False, 0)
+        self.add(panel)
+
+    # ----------------------------------------------------------- яркость
+    def _sync_brightness(self):
+        value = read_brightness()
+        if value is None:
+            self.brightness_label.set_text("—")
+            return
+        self._suppress_scale = True
+        self.brightness_scale.set_value(value)
+        self._suppress_scale = False
+        self.brightness_label.set_text(f"{value}%")
+
+    def _on_scale_press(self, _widget, _event):
+        self._dragging = True
+        return False
+
+    def _on_scale_release(self, _widget, _event):
+        self._dragging = False
+        self._flush_brightness()
+        return False
+
+    def _on_brightness_changed(self, scale):
+        if self._suppress_scale:
+            return
+        value = int(scale.get_value())
+        self.brightness_label.set_text(f"{value}%")
+        self._pending_brightness = value
+        if self._apply_id is None:
+            self._apply_id = GLib.timeout_add(60, self._flush_brightness)
+
+    def _flush_brightness(self):
+        self._apply_id = None
+        value = self._pending_brightness
+        if value is None:
+            return False
+        self._pending_brightness = None
+        threading.Thread(target=set_brightness, args=(value,), daemon=True).start()
+        return False
+
+    def _on_preset(self, _button, value):
+        self.brightness_scale.set_value(value)
+        self._pending_brightness = value
+        self._flush_brightness()
+
+    # ------------------------------------------------------ комфорт для глаз
+    def _temperature_from_warmth(self, warmth):
+        return int(round(MAX_TEMP - (MAX_TEMP - MIN_TEMP) * warmth / 100.0))
+
+    def _sync_comfort(self):
+        self._comfort_enabled = comfort_running()
+        self._suppress_comfort = True
+        self.comfort_switch.set_active(self._comfort_enabled)
+        self._suppress_comfort = False
+
+        warmth = round(
+            (MAX_TEMP - self._temperature) / (MAX_TEMP - MIN_TEMP) * 100
+        )
+        self._suppress_comfort = True
+        self.comfort_scale.set_value(warmth)
+        self._suppress_comfort = False
+        self.comfort_scale.set_sensitive(self._comfort_enabled)
+        self.temp_label.set_text(f"{self._temperature} K")
+
+        if not os.path.exists(NIGHTLIGHT):
+            self.comfort_subtitle.set_text("nightlight не собран")
+            self.comfort_switch.set_sensitive(False)
+        elif self._comfort_enabled:
+            self.comfort_subtitle.set_text(
+                f"Включён · тёплый оттенок {self._temperature} K"
+            )
+        else:
+            self.comfort_subtitle.set_text("Выключен")
+            self.comfort_switch.set_sensitive(True)
+
+    def _on_comfort_switch(self, _switch, state):
+        if self._suppress_comfort:
+            return False
+        self._set_comfort(state)
+        return False
+
+    def _set_comfort(self, enabled):
+        if self._comfort_restart_id is not None:
+            GLib.source_remove(self._comfort_restart_id)
+            self._comfort_restart_id = None
+        self.comfort_switch.set_sensitive(False)
+        threading.Thread(
+            target=self._comfort_worker,
+            args=(enabled, self._temperature),
+            daemon=True,
+        ).start()
+
+    def _comfort_worker(self, enabled, temperature):
+        with _COMFORT_LOCK:
+            if enabled:
+                proc = start_comfort(temperature)
+                if proc is not None:
+                    time.sleep(0.35)
+                    if proc.poll() is not None:
+                        GLib.idle_add(self._comfort_failed)
+                        return
+                else:
+                    GLib.idle_add(self._comfort_failed)
+                    return
+            else:
+                stop_comfort()
+        GLib.idle_add(self._after_comfort)
+
+    def _comfort_failed(self):
+        if not self.get_realized():
+            return False
+        self._sync_comfort()
+        self.comfort_subtitle.set_text("Не удалось включить (нет поддержки gamma)")
+        return False
+
+    def _after_comfort(self):
+        if not self.get_realized():
+            return False
+        self._sync_comfort()
+        return False
+
+    def _on_comfort_changed(self, scale):
+        if self._suppress_comfort:
+            return
+        warmth = int(scale.get_value())
+        self._temperature = self._temperature_from_warmth(warmth)
+        self.temp_label.set_text(f"{self._temperature} K")
+        save_state(self._temperature)
+        if self._comfort_enabled:
+            self.comfort_subtitle.set_text(
+                f"Включён · тёплый оттенок {self._temperature} K"
+            )
+            # Перезапускаем демон с новой температурой, но не чаще,
+            # чем раз в 300 мс — чтобы не плодить процессы при перетаскивании.
+            if self._comfort_restart_id is None:
+                self._comfort_restart_id = GLib.timeout_add(
+                    300, self._restart_comfort
+                )
+        else:
+            self.comfort_subtitle.set_text("Выключен")
+
+    def _restart_comfort(self):
+        self._comfort_restart_id = None
+        threading.Thread(
+            target=self._comfort_worker,
+            args=(True, self._temperature),
+            daemon=True,
+        ).start()
+        return False
+
+    # -------------------------------------------------------------- опрос
+    def _on_poll(self):
+        if self.get_visible() and not self._dragging:
+            self._sync_brightness()
+        return True
+
+    # ------------------------------------------------------------ клавиши
+    def _on_window_key(self, _widget, event):
+        if event.keyval == Gdk.KEY_Escape:
+            self.destroy()
+            return True
+        return False
+
+    def _on_focus_out(self, _widget, _event):
+        GLib.timeout_add(120, self._maybe_close_on_focus_out)
+        return False
+
+    def _maybe_close_on_focus_out(self):
+        if not self.is_active():
+            self.destroy()
+        return False
+
+    # ------------------------------------------------------------- жизнь
+    def _on_destroy(self, _widget):
+        if self._poll_id is not None:
+            GLib.source_remove(self._poll_id)
+            self._poll_id = None
+        if self._apply_id is not None:
+            GLib.source_remove(self._apply_id)
+            self._apply_id = None
+        if self._comfort_restart_id is not None:
+            GLib.source_remove(self._comfort_restart_id)
+            self._comfort_restart_id = None
+        self.app.window = None
+        GLib.idle_add(self.app.quit)
+
+
+class BrightnessApp(Gtk.Application):
+    def __init__(self):
+        super().__init__(
+            application_id=APP_ID,
+            flags=Gio.ApplicationFlags.FLAGS_NONE,
+        )
+        self.window = None
+
+    def do_activate(self):
+        load_css()
+        if self.window is None:
+            self.window = BrightnessWindow(self)
+            self.add_window(self.window)
+        else:
+            self.window._sync_brightness()
+            self.window._sync_comfort()
+        self.window.show_all()
+        self.window.present()
+
+
+def main():
+    app = BrightnessApp()
+    return app.run(sys.argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,740 @@
+#!/usr/bin/env python3
+"""Bluetooth-устройства — всплывающее окно GTK3 + gtk-layer-shell.
+
+Открывается по клику на модуль «bluetooth» в waybar.
+
+Возможности:
+  • список известных и найденных Bluetooth-устройств;
+  • клик по устройству — подключить (при необходимости сначала сопрячь)
+    или отключить уже подключённое;
+  • поиск новых устройств;
+  • включение/выключение адаптера;
+  • Esc — закрыть.
+
+Работает через bluetoothctl (BlueZ).
+"""
+
+import os
+import re
+import subprocess
+import sys
+import threading
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("GtkLayerShell", "0.1")
+from gi.repository import Gdk, Gio, GLib, Gtk, GtkLayerShell, Pango  # noqa: E402
+
+APP_ID = "org.dima.BluetoothPopup"
+TEST_MODE = os.environ.get("BLUETOOTH_UI_TEST") == "1"
+TOP_MARGIN = int(os.environ.get("BLUETOOTH_UI_TOP_MARGIN", "44"))
+POLL_SECONDS = 3
+SCAN_SECONDS = 12
+
+CSS = b"""
+window { background-color: transparent; }
+
+.panel {
+    background-color: rgba(26, 27, 38, 0.97);
+    border: 1px solid rgba(122, 162, 247, 0.55);
+    border-radius: 14px;
+    box-shadow: 0 10px 32px rgba(0, 0, 0, 0.55);
+    padding: 12px;
+}
+
+.header { margin-bottom: 6px; }
+.title-icon {
+    color: #7aa2f7;
+    font-size: 20px;
+    font-weight: bold;
+    font-family: 'JetBrainsMono Nerd Font Propo', 'Symbols Nerd Font', monospace;
+}
+.title { color: #c0caf5; font-size: 14px; font-weight: bold; }
+
+.count { color: #565f89; font-size: 11px; }
+
+button.ghost {
+    background-image: none;
+    background-color: rgba(192, 202, 245, 0.08);
+    border: 1px solid rgba(192, 202, 245, 0.12);
+    border-radius: 8px;
+    color: #c0caf5;
+    padding: 3px 10px;
+    font-size: 11px;
+    box-shadow: none;
+    text-shadow: none;
+}
+button.ghost:hover {
+    background-color: rgba(122, 162, 247, 0.18);
+    border-color: rgba(122, 162, 247, 0.55);
+}
+button.ghost:disabled { color: #565f89; }
+
+.status-card {
+    background-color: rgba(41, 46, 66, 0.55);
+    border: 1px solid rgba(192, 202, 245, 0.10);
+    border-radius: 12px;
+    padding: 9px 11px;
+    margin-bottom: 8px;
+}
+.status-title { color: #c0caf5; font-size: 12px; font-weight: bold; }
+.status-sub { color: #565f89; font-size: 10px; margin-top: 2px; }
+.status-icon {
+    color: #7aa2f7;
+    font-size: 20px;
+    font-family: 'JetBrainsMono Nerd Font Propo', 'Symbols Nerd Font', monospace;
+}
+.status-icon.off { color: #565f89; }
+.status-icon.on { color: #7aa2f7; }
+
+switch {
+    background-color: rgba(192, 202, 245, 0.14);
+    border: 1px solid rgba(192, 202, 245, 0.18);
+    border-radius: 12px;
+    box-shadow: none;
+    min-width: 38px;
+    min-height: 20px;
+}
+switch:checked {
+    background-color: rgba(122, 162, 247, 0.85);
+    border-color: #7aa2f7;
+}
+switch slider {
+    background-color: #c0caf5;
+    border-radius: 10px;
+    min-width: 18px;
+    min-height: 18px;
+    box-shadow: none;
+}
+switch image { color: transparent; }
+
+scrolledwindow { background: transparent; }
+scrolledwindow undershoot.top,
+scrolledwindow undershoot.bottom { background-image: none; }
+
+list { background: transparent; color: #c0caf5; }
+
+row.device-row {
+    background: transparent;
+    border-radius: 9px;
+    padding: 6px 8px;
+    margin: 1px 0;
+}
+row.device-row:hover { background-color: rgba(122, 162, 247, 0.10); }
+row.device-row.connected { background-color: rgba(122, 162, 247, 0.16); }
+
+.device-icon {
+    color: #565f89;
+    font-size: 18px;
+    min-width: 26px;
+    font-family: 'JetBrainsMono Nerd Font Propo', 'Symbols Nerd Font', monospace;
+}
+row.device-row.connected .device-icon { color: #a6e3a1; }
+.device-name { color: #c0caf5; font-size: 12px; }
+row.device-row.connected .device-name { font-weight: bold; }
+.device-meta { color: #565f89; font-size: 10px; margin-top: 1px; }
+
+.battery { color: #565f89; font-size: 10px; }
+
+.badge {
+    border-radius: 7px;
+    padding: 1px 7px;
+    font-size: 9px;
+    font-weight: bold;
+}
+.badge.connected { color: #1a1b26; background-color: #a6e3a1; }
+.badge.paired { color: #565f89; background-color: rgba(192, 202, 245, 0.10); }
+.badge.available { color: #1a1b26; background-color: #7dcfff; }
+
+.empty {
+    color: #565f89;
+    font-size: 12px;
+    padding: 26px 8px;
+}
+
+.footer {
+    color: #565f89;
+    font-size: 10px;
+    margin-top: 8px;
+}
+"""
+
+
+def load_css():
+    provider = Gtk.CssProvider()
+    provider.load_from_data(CSS)
+    screen = Gdk.Screen.get_default()
+    if screen is not None:
+        Gtk.StyleContext.add_provider_for_screen(
+            screen,
+            provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+        )
+
+
+# --------------------------------------------------------------------------
+# bluetoothctl-помощники
+# --------------------------------------------------------------------------
+def run(cmd, timeout=10):
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+            check=False,
+        )
+        return (
+            proc.returncode,
+            proc.stdout.decode("utf-8", "replace"),
+            proc.stderr.decode("utf-8", "replace"),
+        )
+    except FileNotFoundError:
+        return 127, "", "bluetoothctl не найден"
+    except subprocess.TimeoutExpired:
+        return 124, "", "таймаут команды"
+
+
+def bt(*args, timeout=10):
+    return run(["bluetoothctl", *args], timeout=timeout)
+
+
+def parse_adapter(out):
+    data = {
+        "powered": False,
+        "discovering": False,
+        "alias": "Bluetooth",
+        "address": "",
+    }
+    for line in out.splitlines():
+        line = line.strip()
+        if line.startswith("Powered:"):
+            data["powered"] = line.split(":", 1)[1].strip() == "yes"
+        elif line.startswith("Discovering:"):
+            data["discovering"] = line.split(":", 1)[1].strip() == "yes"
+        elif line.startswith("Alias:"):
+            data["alias"] = line.split(":", 1)[1].strip()
+        elif line.startswith("Controller "):
+            match = re.search(r"Controller\s+([0-9A-Fa-f:]{17})", line)
+            if match:
+                data["address"] = match.group(1)
+    return data
+
+
+def parse_devices(out):
+    devices = []
+    for line in out.splitlines():
+        match = re.match(r"^Device\s+([0-9A-Fa-f:]{17})\s*(.*)$", line.strip())
+        if not match:
+            continue
+        mac = match.group(1).upper()
+        name = match.group(2).strip() or mac
+        devices.append({"mac": mac, "name": name})
+    return devices
+
+
+def parse_info(out, fallback_name=""):
+    info = {
+        "name": fallback_name,
+        "paired": False,
+        "trusted": False,
+        "connected": False,
+        "icon": "",
+        "battery": None,
+        "rssi": None,
+    }
+    alias = ""
+    has_name = False
+    for line in out.splitlines():
+        line = line.strip()
+        if line.startswith("Name:"):
+            info["name"] = line.split(":", 1)[1].strip()
+            has_name = True
+        elif line.startswith("Alias:"):
+            alias = line.split(":", 1)[1].strip()
+        elif line.startswith("Paired:"):
+            info["paired"] = line.split(":", 1)[1].strip() == "yes"
+        elif line.startswith("Trusted:"):
+            info["trusted"] = line.split(":", 1)[1].strip() == "yes"
+        elif line.startswith("Connected:"):
+            info["connected"] = line.split(":", 1)[1].strip() == "yes"
+        elif line.startswith("Icon:"):
+            info["icon"] = line.split(":", 1)[1].strip()
+        elif line.startswith("Battery Percentage:") or line.startswith("Battery:"):
+            match = re.search(r"\((\d+)\)", line)
+            if match:
+                info["battery"] = int(match.group(1))
+        elif line.startswith("RSSI:"):
+            match = re.search(r"(-?\d+)", line)
+            if match:
+                info["rssi"] = int(match.group(1))
+    if alias and (not has_name or info["name"] == fallback_name):
+        info["name"] = alias
+    return info
+
+
+def device_icon(icon):
+    icon = icon or ""
+    if "headset" in icon or "headphone" in icon:
+        return "\uf025"
+    if "audio" in icon or "speaker" in icon:
+        return "\uf028"
+    if "keyboard" in icon:
+        return "\uf11c"
+    if "mouse" in icon:
+        return "\uf245"
+    if "gamepad" in icon or "joystick" in icon:
+        return "\uf11b"
+    if "phone" in icon:
+        return "\uf10b"
+    if "computer" in icon:
+        return "\uf108"
+    return "\uf293"
+
+
+def gather():
+    rc, out, _ = bt("show", timeout=5)
+    adapter = parse_adapter(out) if rc == 0 else {
+        "powered": False,
+        "discovering": False,
+        "alias": "Bluetooth",
+        "address": "",
+        "present": False,
+    }
+    adapter["present"] = rc == 0 and bool(adapter.get("address"))
+
+    devices = []
+    if rc == 0:
+        rc2, out2, _ = bt("devices", timeout=5)
+        if rc2 == 0:
+            for device in parse_devices(out2):
+                rc3, out3, _ = bt("info", device["mac"], timeout=5)
+                info = parse_info(out3, device["name"]) if rc3 == 0 else {
+                    "name": device["name"],
+                    "paired": False,
+                    "trusted": False,
+                    "connected": False,
+                    "icon": "",
+                    "battery": None,
+                    "rssi": None,
+                }
+                devices.append(
+                    {
+                        "mac": device["mac"],
+                        "name": info["name"] or device["name"],
+                        "paired": info["paired"],
+                        "trusted": info["trusted"],
+                        "connected": info["connected"],
+                        "battery": info["battery"],
+                        "rssi": info["rssi"],
+                        "icon": device_icon(info["icon"]),
+                    }
+                )
+
+    devices.sort(
+        key=lambda d: (
+            not d["connected"],
+            not d["paired"],
+            d["name"].lower(),
+        )
+    )
+    return {"adapter": adapter, "devices": devices}
+
+
+def connect_device(device):
+    mac = device["mac"]
+    if not device["paired"]:
+        bt("pair", mac, timeout=30)
+        bt("trust", mac, timeout=10)
+    rc, out, err = bt("connect", mac, timeout=30)
+    text = (out + "\n" + err).strip()
+    ok = rc == 0 and "successful" in text.lower()
+    return ok, text.splitlines()[-1] if text else ""
+
+
+def disconnect_device(mac):
+    rc, out, err = bt("disconnect", mac, timeout=20)
+    text = (out + "\n" + err).strip()
+    ok = rc == 0 and "successful" in text.lower()
+    return ok, text.splitlines()[-1] if text else ""
+
+
+# --------------------------------------------------------------------------
+# Окно
+# --------------------------------------------------------------------------
+class BluetoothWindow(Gtk.Window):
+    def __init__(self, app):
+        super().__init__(type=Gtk.WindowType.TOPLEVEL)
+        self.app = app
+        self._devices = []
+        self._busy = False
+        self._scanning = False
+        self._connecting = None
+        self._auto_scanned = False
+        self._poll_id = None
+        self._retry_id = None
+
+        self.set_title("Bluetooth")
+        self.set_decorated(False)
+        self.set_resizable(False)
+        self.set_skip_taskbar_hint(True)
+        self.set_skip_pager_hint(True)
+        self.set_type_hint(Gdk.WindowTypeHint.DIALOG)
+        self.set_size_request(420, -1)
+
+        screen = self.get_screen()
+        visual = screen.get_rgba_visual()
+        if visual is not None:
+            self.set_visual(visual)
+        self.set_app_paintable(True)
+
+        GtkLayerShell.init_for_window(self)
+        GtkLayerShell.set_namespace(self, "bluetooth-popup")
+        GtkLayerShell.set_layer(self, GtkLayerShell.Layer.OVERLAY)
+        GtkLayerShell.set_exclusive_zone(self, -1)
+        GtkLayerShell.set_keyboard_mode(self, GtkLayerShell.KeyboardMode.EXCLUSIVE)
+        GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.TOP, True)
+        GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.RIGHT, True)
+        GtkLayerShell.set_margin(self, GtkLayerShell.Edge.TOP, TOP_MARGIN)
+        GtkLayerShell.set_margin(self, GtkLayerShell.Edge.RIGHT, 8)
+
+        self.connect("focus-out-event", self._on_focus_out)
+        self.connect("destroy", self._on_destroy)
+        self.connect("key-press-event", self._on_window_key)
+
+        self._build_ui()
+        self.refresh()
+
+        self._poll_id = GLib.timeout_add_seconds(POLL_SECONDS, self._on_poll)
+
+        if TEST_MODE:
+            GLib.timeout_add(1200, app.quit)
+
+    # ------------------------------------------------------------------ UI
+    def _build_ui(self):
+        panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        panel.get_style_context().add_class("panel")
+
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        header.get_style_context().add_class("header")
+        icon = Gtk.Label(label="\uf293")
+        icon.get_style_context().add_class("title-icon")
+        title = Gtk.Label(label="Bluetooth", xalign=0)
+        title.get_style_context().add_class("title")
+
+        self.count_label = Gtk.Label(xalign=1)
+        self.count_label.get_style_context().add_class("count")
+
+        self.scan_button = Gtk.Button(label="Поиск")
+        self.scan_button.get_style_context().add_class("ghost")
+        self.scan_button.set_relief(Gtk.ReliefStyle.NONE)
+        self.scan_button.set_can_focus(False)
+        self.scan_button.connect("clicked", lambda *_: self.start_scan())
+
+        header.pack_start(icon, False, False, 0)
+        header.pack_start(title, False, False, 0)
+        header.pack_start(self.count_label, True, True, 0)
+        header.pack_start(self.scan_button, False, False, 0)
+
+        card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        card.get_style_context().add_class("status-card")
+
+        self.status_icon = Gtk.Label(label="\uf293")
+        self.status_icon.get_style_context().add_class("status-icon")
+        self.status_icon.get_style_context().add_class("off")
+
+        status_text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.status_title = Gtk.Label(label="Проверка…", xalign=0)
+        self.status_title.get_style_context().add_class("status-title")
+        self.status_sub = Gtk.Label(label="", xalign=0)
+        self.status_sub.get_style_context().add_class("status-sub")
+        status_text.pack_start(self.status_title, False, False, 0)
+        status_text.pack_start(self.status_sub, False, False, 0)
+
+        self.power_switch = Gtk.Switch()
+        self.power_switch.set_valign(Gtk.Align.CENTER)
+        self.power_switch.set_can_focus(False)
+        self.power_switch.connect("state-set", self._on_power_switch)
+
+        card.pack_start(self.status_icon, False, False, 0)
+        card.pack_start(status_text, True, True, 0)
+        card.pack_start(self.power_switch, False, False, 0)
+
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scrolled.set_shadow_type(Gtk.ShadowType.NONE)
+        scrolled.set_min_content_height(250)
+        scrolled.set_max_content_height(470)
+        scrolled.set_overlay_scrolling(True)
+
+        self.listbox = Gtk.ListBox()
+        self.listbox.set_selection_mode(Gtk.SelectionMode.NONE)
+        self.listbox.set_activate_on_single_click(True)
+        self.listbox.connect("row-activated", self._on_row_activated)
+        scrolled.add(self.listbox)
+
+        footer = Gtk.Label(
+            label="Клик по устройству — подключить/отключить · Esc — закрыть",
+            xalign=0,
+        )
+        footer.get_style_context().add_class("footer")
+
+        panel.pack_start(header, False, False, 0)
+        panel.pack_start(card, False, False, 0)
+        panel.pack_start(scrolled, True, True, 0)
+        panel.pack_start(footer, False, False, 0)
+        self.add(panel)
+
+    # -------------------------------------------------------------- данные
+    def refresh(self):
+        if self._busy:
+            return
+        self._busy = True
+        threading.Thread(target=self._gather, daemon=True).start()
+
+    def _gather(self):
+        data = gather()
+        GLib.idle_add(self._apply, data)
+
+    def _apply(self, data):
+        self._busy = False
+        if not self.get_realized():
+            return
+
+        adapter = data["adapter"]
+        powered = adapter["powered"]
+        present = adapter.get("present", True)
+
+        self.power_switch.handler_block_by_func(self._on_power_switch)
+        self.power_switch.set_active(powered)
+        self.power_switch.handler_unblock_by_func(self._on_power_switch)
+        self.power_switch.set_sensitive(present and self._connecting is None)
+
+        ctx = self.status_icon.get_style_context()
+        for cls in ("off", "on"):
+            ctx.remove_class(cls)
+
+        if not present:
+            self.status_title.set_text("Адаптер не найден")
+            self.status_sub.set_text("Bluetooth-контроллер недоступен")
+            ctx.add_class("off")
+        elif not powered:
+            self.status_title.set_text(adapter["alias"])
+            self.status_sub.set_text("Bluetooth выключен")
+            ctx.add_class("off")
+        else:
+            self.status_title.set_text(adapter["alias"])
+            if self._connecting:
+                self.status_sub.set_text(f"Подключение к {self._connecting}…")
+            elif self._scanning:
+                self.status_sub.set_text("Поиск устройств…")
+            else:
+                self.status_sub.set_text(
+                    f"Устройств: {len(data['devices'])} · «Поиск» — искать новые"
+                )
+            ctx.add_class("on")
+
+        self.count_label.set_text(str(len(data["devices"])) if powered else "")
+        self._devices = data["devices"] if powered else []
+        self._refill()
+
+        if powered and not self._auto_scanned and not TEST_MODE:
+            self._auto_scanned = True
+            GLib.timeout_add(300, self._auto_scan)
+
+    def _auto_scan(self):
+        if self.get_realized() and not self._scanning:
+            self.start_scan()
+        return False
+
+    def _refill(self):
+        for child in self.listbox.get_children():
+            self.listbox.remove(child)
+
+        if not self._devices:
+            empty = Gtk.Label(
+                label="Устройства не найдены\nНажмите «Поиск», чтобы начать обнаружение",
+                xalign=0.5,
+                justify=Gtk.Justification.CENTER,
+            )
+            empty.get_style_context().add_class("empty")
+            self.listbox.add(empty)
+            self.listbox.show_all()
+            return
+
+        for device in self._devices:
+            row = Gtk.ListBoxRow()
+            row.get_style_context().add_class("device-row")
+            row.device = device
+            if device["connected"]:
+                row.get_style_context().add_class("connected")
+
+            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            icon = Gtk.Label(label=device["icon"])
+            icon.get_style_context().add_class("device-icon")
+            icon.set_valign(Gtk.Align.CENTER)
+
+            text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+            name = Gtk.Label(label=device["name"], xalign=0)
+            name.get_style_context().add_class("device-name")
+            name.set_ellipsize(Pango.EllipsizeMode.END)
+
+            meta_parts = [device["mac"]]
+            if device["rssi"] is not None and not device["connected"]:
+                meta_parts.append(f"{device['rssi']} dBm")
+            if device["battery"] is not None:
+                meta_parts.append(f"батарея {device['battery']}%")
+            meta = Gtk.Label(label=" · ".join(meta_parts), xalign=0)
+            meta.get_style_context().add_class("device-meta")
+            meta.set_ellipsize(Pango.EllipsizeMode.END)
+            text.pack_start(name, False, False, 0)
+            text.pack_start(meta, False, False, 0)
+
+            if device["connected"]:
+                badge_text, badge_class = "Подключено", "connected"
+            elif device["paired"]:
+                badge_text, badge_class = "Сопряжено", "paired"
+            else:
+                badge_text, badge_class = "Доступно", "available"
+
+            badge = Gtk.Label(label=badge_text)
+            badge.get_style_context().add_class("badge")
+            badge.get_style_context().add_class(badge_class)
+            badge.set_valign(Gtk.Align.CENTER)
+
+            box.pack_start(icon, False, False, 0)
+            box.pack_start(text, True, True, 0)
+            box.pack_start(badge, False, False, 0)
+            row.add(box)
+            self.listbox.add(row)
+
+        self.listbox.show_all()
+
+    # ------------------------------------------------------------ действия
+    def start_scan(self):
+        if self._scanning or self._connecting is not None:
+            return
+        self._scanning = True
+        self.scan_button.set_label("Поиск…")
+        self.scan_button.set_sensitive(False)
+        self.status_sub.set_text("Поиск устройств…")
+        threading.Thread(target=self._scan_worker, daemon=True).start()
+
+    def _scan_worker(self):
+        bt("--timeout", str(SCAN_SECONDS), "scan", "on", timeout=SCAN_SECONDS + 8)
+        GLib.idle_add(self._scan_done)
+
+    def _scan_done(self):
+        self._scanning = False
+        if not self.get_realized():
+            return False
+        self.scan_button.set_label("Поиск")
+        self.scan_button.set_sensitive(True)
+        self.refresh()
+        return False
+
+    def _on_power_switch(self, _switch, state):
+        self.power_switch.set_sensitive(False)
+        if not state:
+            self._scanning = False
+        threading.Thread(target=self._power_worker, args=(state,), daemon=True).start()
+        return False
+
+    def _power_worker(self, state):
+        bt("power", "on" if state else "off", timeout=15)
+        GLib.idle_add(self._power_done)
+
+    def _power_done(self):
+        self.power_switch.set_sensitive(True)
+        self.status_sub.set_text("")
+        self.refresh()
+        return False
+
+    def _on_row_activated(self, _listbox, row):
+        device = getattr(row, "device", None)
+        if not device or self._connecting is not None:
+            return
+        self._connecting = device["name"]
+        self.status_sub.set_text(f"Подключение к {device['name']}…")
+        threading.Thread(
+            target=self._toggle_worker, args=(device,), daemon=True
+        ).start()
+
+    def _toggle_worker(self, device):
+        if device["connected"]:
+            ok, message = disconnect_device(device["mac"])
+        else:
+            ok, message = connect_device(device)
+        GLib.idle_add(self._toggle_done, device, ok, message)
+
+    def _toggle_done(self, device, ok, message):
+        self._connecting = None
+        if not self.get_realized():
+            return False
+        if not ok:
+            self.status_sub.set_text(
+                message or f"Не удалось подключить {device['name']}"
+            )
+        self.refresh()
+        return False
+
+    # ------------------------------------------------------------- опрос
+    def _on_poll(self):
+        if self.get_visible() and not self._busy and self._connecting is None:
+            self.refresh()
+        return True
+
+    # ------------------------------------------------------------ клавиши
+    def _on_window_key(self, _widget, event):
+        if event.keyval == Gdk.KEY_Escape:
+            self.destroy()
+            return True
+        return False
+
+    def _on_focus_out(self, _widget, _event):
+        GLib.timeout_add(120, self._maybe_close_on_focus_out)
+        return False
+
+    def _maybe_close_on_focus_out(self):
+        if not self.is_active():
+            self.destroy()
+        return False
+
+    # ------------------------------------------------------------- жизнь
+    def _on_destroy(self, _widget):
+        if self._poll_id is not None:
+            GLib.source_remove(self._poll_id)
+            self._poll_id = None
+        if self._retry_id is not None:
+            GLib.source_remove(self._retry_id)
+            self._retry_id = None
+        self.app.window = None
+        GLib.idle_add(self.app.quit)
+
+
+class BluetoothApp(Gtk.Application):
+    def __init__(self):
+        super().__init__(
+            application_id=APP_ID,
+            flags=Gio.ApplicationFlags.FLAGS_NONE,
+        )
+        self.window = None
+
+    def do_activate(self):
+        load_css()
+        if self.window is None:
+            self.window = BluetoothWindow(self)
+            self.add_window(self.window)
+        self.window.show_all()
+        self.window.present()
+
+
+def main():
+    app = BluetoothApp()
+    return app.run(sys.argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

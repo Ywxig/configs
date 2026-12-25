@@ -1,0 +1,649 @@
+#!/usr/bin/env python3
+"""Громкость и аудиоустройства — всплывающее окно GTK3 + gtk-layer-shell.
+
+Открывается по клику на модуль «pulseaudio» в waybar.
+
+Возможности:
+  • ползунок громкости вывода (и отдельно — микрофона);
+  • кнопки выключения звука;
+  • список доступных устройств вывода и ввода;
+  • клик по устройству — сделать его устройством по умолчанию
+    (текущие потоки при этом переносятся на него);
+  • Esc — закрыть.
+
+Данные читаются через pactl (PipeWire/PulseAudio).
+"""
+
+import json
+import os
+import subprocess
+import sys
+import threading
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("GtkLayerShell", "0.1")
+from gi.repository import Gdk, Gio, GLib, Gtk, GtkLayerShell, Pango  # noqa: E402
+
+APP_ID = "org.dima.AudioPopup"
+TEST_MODE = os.environ.get("AUDIO_UI_TEST") == "1"
+TOP_MARGIN = int(os.environ.get("AUDIO_UI_TOP_MARGIN", "44"))
+POLL_SECONDS = 2
+
+CSS = b"""
+window { background-color: transparent; }
+
+.panel {
+    background-color: rgba(26, 27, 38, 0.97);
+    border: 1px solid rgba(122, 162, 247, 0.55);
+    border-radius: 14px;
+    box-shadow: 0 10px 32px rgba(0, 0, 0, 0.55);
+    padding: 12px;
+}
+
+.header { margin-bottom: 6px; }
+.title-icon {
+    color: #7aa2f7;
+    font-size: 18px;
+    font-weight: bold;
+    font-family: 'JetBrainsMono Nerd Font Propo', 'Symbols Nerd Font', monospace;
+}
+.title { color: #c0caf5; font-size: 14px; font-weight: bold; }
+
+.section {
+    background-color: rgba(41, 46, 66, 0.55);
+    border: 1px solid rgba(192, 202, 245, 0.10);
+    border-radius: 12px;
+    padding: 9px 10px;
+    margin-top: 8px;
+}
+.section-title { color: #7aa2f7; font-size: 12px; font-weight: bold; }
+
+.volume-value {
+    color: #c0caf5;
+    font-size: 12px;
+    font-weight: bold;
+    min-width: 40px;
+}
+.hint { color: #565f89; font-size: 10px; }
+
+button.icon {
+    background-image: none;
+    background-color: rgba(192, 202, 245, 0.08);
+    border: 1px solid rgba(192, 202, 245, 0.12);
+    border-radius: 8px;
+    color: #c0caf5;
+    padding: 3px 8px;
+    box-shadow: none;
+    text-shadow: none;
+}
+button.icon:hover {
+    background-color: rgba(122, 162, 247, 0.18);
+    border-color: rgba(122, 162, 247, 0.55);
+}
+button.icon.muted { color: #f2555a; border-color: rgba(242, 85, 90, 0.45); }
+
+scale { background: transparent; }
+scale trough {
+    background-color: rgba(192, 202, 245, 0.14);
+    border-radius: 6px;
+    min-height: 8px;
+}
+scale highlight {
+    background-image: linear-gradient(90deg, #7aa2f7, #7dcfff);
+    border-radius: 6px;
+}
+scale slider {
+    background-color: #c0caf5;
+    border: 1px solid rgba(26, 27, 38, 0.8);
+    border-radius: 50%;
+    min-width: 14px;
+    min-height: 14px;
+    margin: -4px 0;
+    box-shadow: 0 0 4px rgba(122, 162, 247, 0.7);
+}
+
+list { background: transparent; color: #c0caf5; }
+row.device-row {
+    background: transparent;
+    border-radius: 9px;
+    padding: 6px 8px;
+    margin: 1px 0;
+}
+row.device-row:hover { background-color: rgba(122, 162, 247, 0.10); }
+row.device-row.active { background-color: rgba(122, 162, 247, 0.16); }
+
+.device-icon {
+    color: #565f89;
+    font-size: 17px;
+    min-width: 24px;
+    font-family: 'JetBrainsMono Nerd Font Propo', 'Symbols Nerd Font', monospace;
+}
+row.device-row.active .device-icon { color: #a6e3a1; }
+.device-name { color: #c0caf5; font-size: 12px; }
+row.device-row.active .device-name { font-weight: bold; }
+.device-meta { color: #565f89; font-size: 10px; margin-top: 1px; }
+.check { color: #a6e3a1; font-size: 13px; min-width: 16px; }
+.empty { color: #565f89; font-size: 11px; padding: 8px; }
+.footer { color: #565f89; font-size: 10px; margin-top: 8px; }
+"""
+
+
+def load_css():
+    provider = Gtk.CssProvider()
+    provider.load_from_data(CSS)
+    screen = Gdk.Screen.get_default()
+    if screen is not None:
+        Gtk.StyleContext.add_provider_for_screen(
+            screen,
+            provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+        )
+
+
+# --------------------------------------------------------------------------
+# pactl-помощники
+# --------------------------------------------------------------------------
+def run(cmd, timeout=5):
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+            check=False,
+        )
+        return (
+            proc.returncode,
+            proc.stdout.decode("utf-8", "replace"),
+            proc.stderr.decode("utf-8", "replace"),
+        )
+    except FileNotFoundError:
+        return 127, "", "pactl не найден"
+    except subprocess.TimeoutExpired:
+        return 124, "", "таймаут команды"
+
+
+def percent_of(device):
+    values = []
+    for channel in (device.get("volume") or {}).values():
+        raw = str(channel.get("value_percent", "")).strip().rstrip("%")
+        try:
+            values.append(float(raw))
+        except ValueError:
+            pass
+    if not values:
+        return 0
+    return int(round(sum(values) / len(values)))
+
+
+def device_icon(device, is_source=False):
+    icon = (device.get("properties") or {}).get("device.icon_name", "")
+    name = device.get("name", "")
+    if "bluetooth" in icon or "bluez" in name:
+        return "\uf293"
+    if "headset" in icon:
+        return "\uee59"
+    if "headphone" in icon:
+        return "\uf025"
+    if "hdmi" in name or "hdmi" in icon:
+        return "\uf108"
+    if "speaker" in icon:
+        return "\uf028"
+    return "\uf130" if is_source else "\uf028"
+
+
+def load_devices(kind):
+    """kind: 'sinks' или 'sources'."""
+    rc, out, _ = run(["pactl", "-f", "json", "list", kind])
+    if rc != 0:
+        return []
+    try:
+        raw = json.loads(out)
+    except (ValueError, TypeError):
+        return []
+
+    devices = []
+    for item in raw:
+        name = item.get("name", "")
+        if kind == "sources" and ".monitor" in name:
+            continue
+        devices.append(
+            {
+                "name": name,
+                "description": item.get("description") or name,
+                "mute": bool(item.get("mute", False)),
+                "percent": percent_of(item),
+                "icon": device_icon(item, is_source=(kind == "sources")),
+                "state": item.get("state", ""),
+            }
+        )
+    return devices
+
+
+def get_default(kind):
+    cmd = "get-default-sink" if kind == "sinks" else "get-default-source"
+    rc, out, _ = run(["pactl", cmd])
+    return out.strip() if rc == 0 else ""
+
+
+def set_default(kind, name):
+    if not name:
+        return
+    run(["pactl", "set-default-sink" if kind == "sinks" else "set-default-source", name])
+    # Переносим уже играющие/записывающие потоки на новое устройство.
+    stream_kind = "sink-inputs" if kind == "sinks" else "source-outputs"
+    move_cmd = "move-sink-input" if kind == "sinks" else "move-source-output"
+    rc, out, _ = run(["pactl", "list", "short", stream_kind])
+    if rc != 0:
+        return
+    for line in out.splitlines():
+        index = line.split("\t", 1)[0].strip()
+        if index:
+            run(["pactl", move_cmd, index, name])
+
+
+def set_mute(kind, name, muted):
+    if not name:
+        return
+    cmd = "set-sink-mute" if kind == "sinks" else "set-source-mute"
+    run(["pactl", cmd, name, "1" if muted else "0"])
+
+
+def set_volume(kind, name, value):
+    if not name:
+        return
+    cmd = "set-sink-volume" if kind == "sinks" else "set-source-volume"
+    run(["pactl", cmd, name, f"{int(value)}%"])
+
+
+# --------------------------------------------------------------------------
+# Окно
+# --------------------------------------------------------------------------
+class VolumeSection(Gtk.Box):
+    """Секция: заголовок, текущее устройство, ползунок, список устройств."""
+
+    def __init__(self, window, kind, title, icon):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.window = window
+        self.kind = kind
+        self.get_style_context().add_class("section")
+
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        label = Gtk.Label(label=title, xalign=0)
+        label.get_style_context().add_class("section-title")
+
+        self.mute_button = Gtk.Button()
+        self.mute_button.set_relief(Gtk.ReliefStyle.NONE)
+        self.mute_button.set_can_focus(False)
+        self.mute_button.get_style_context().add_class("icon")
+        self.mute_button.connect("clicked", self._on_mute)
+
+        self.percent_label = Gtk.Label(label="—", xalign=1)
+        self.percent_label.get_style_context().add_class("volume-value")
+
+        header.pack_start(label, False, False, 0)
+        header.pack_start(Gtk.Box(), True, True, 0)
+        header.pack_start(self.percent_label, False, False, 0)
+        header.pack_start(self.mute_button, False, False, 0)
+
+        self.current_label = Gtk.Label(label="", xalign=0)
+        self.current_label.get_style_context().add_class("hint")
+        self.current_label.set_ellipsize(Pango.EllipsizeMode.END)
+
+        self.scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+        self.scale.set_draw_value(False)
+        self.scale.set_can_focus(False)
+        self.scale.set_increments(1, 5)
+        self.scale.connect("value-changed", self._on_scale_changed)
+        self.scale.connect("button-press-event", self._on_scale_press)
+        self.scale.connect("button-release-event", self._on_scale_release)
+
+        self.listbox = Gtk.ListBox()
+        self.listbox.set_selection_mode(Gtk.SelectionMode.NONE)
+        self.listbox.set_activate_on_single_click(True)
+        self.listbox.connect("row-activated", self._on_row_activated)
+
+        self.pack_start(header, False, False, 0)
+        self.pack_start(self.current_label, False, False, 0)
+        self.pack_start(self.scale, False, False, 0)
+        self.pack_start(self.listbox, False, False, 2)
+
+        self._icon = icon
+        self._devices = []
+        self._default = ""
+        self._dragging = False
+        self._suppress = False
+
+    # ---------------------------------------------------------- состояние
+    def apply(self, devices, default_name):
+        self._devices = devices
+        self._default = default_name
+
+        current = next((d for d in devices if d["name"] == default_name), None)
+        if current:
+            self.current_label.set_text(current["description"])
+            percent = current["percent"]
+            muted = current["mute"]
+        else:
+            self.current_label.set_text("Устройство не выбрано")
+            percent = 0
+            muted = False
+
+        if not self._dragging:
+            self._suppress = True
+            self.scale.set_value(percent)
+            self._suppress = False
+        self.percent_label.set_text(f"{percent}%")
+
+        ctx = self.mute_button.get_style_context()
+        if muted:
+            self.mute_button.set_label("\uf026")
+            if not ctx.has_class("muted"):
+                ctx.add_class("muted")
+        else:
+            self.mute_button.set_label("\uf028" if self.kind == "sinks" else "\uf130")
+            if ctx.has_class("muted"):
+                ctx.remove_class("muted")
+
+        self._refill()
+
+    def _refill(self):
+        for child in self.listbox.get_children():
+            self.listbox.remove(child)
+
+        if not self._devices:
+            empty = Gtk.Label(label="Устройства не найдены", xalign=0)
+            empty.get_style_context().add_class("empty")
+            self.listbox.add(empty)
+            self.listbox.show_all()
+            return
+
+        for device in self._devices:
+            row = Gtk.ListBoxRow()
+            row.get_style_context().add_class("device-row")
+            row.device = device
+
+            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            icon = Gtk.Label(label=device["icon"])
+            icon.get_style_context().add_class("device-icon")
+            icon.set_valign(Gtk.Align.CENTER)
+
+            text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+            name = Gtk.Label(label=device["description"], xalign=0)
+            name.get_style_context().add_class("device-name")
+            name.set_ellipsize(Pango.EllipsizeMode.END)
+            meta = Gtk.Label(
+                label=device["name"] if device["name"] != device["description"] else "",
+                xalign=0,
+            )
+            meta.get_style_context().add_class("device-meta")
+            meta.set_ellipsize(Pango.EllipsizeMode.END)
+            text.pack_start(name, False, False, 0)
+            if meta.get_text():
+                text.pack_start(meta, False, False, 0)
+
+            active = device["name"] == self._default
+            check = Gtk.Label(label="✓" if active else "")
+            check.get_style_context().add_class("check")
+            check.set_valign(Gtk.Align.CENTER)
+
+            box.pack_start(icon, False, False, 0)
+            box.pack_start(text, True, True, 0)
+            box.pack_start(check, False, False, 0)
+            row.add(box)
+
+            if active:
+                row.get_style_context().add_class("active")
+            self.listbox.add(row)
+
+        self.listbox.show_all()
+
+    # ------------------------------------------------------------ события
+    def _on_scale_press(self, _widget, _event):
+        self._dragging = True
+        return False
+
+    def _on_scale_release(self, _widget, _event):
+        self._dragging = False
+        self._apply_volume()
+        return False
+
+    def _on_scale_changed(self, scale):
+        if self._suppress:
+            return
+        value = int(scale.get_value())
+        self.percent_label.set_text(f"{value}%")
+        if not self._dragging:
+            self._apply_volume()
+        else:
+            self.window.schedule_volume_apply(self, value)
+
+    def _apply_volume(self):
+        if not self._default:
+            return
+        value = int(self.scale.get_value())
+        threading.Thread(
+            target=set_volume,
+            args=(self.kind, self._default, value),
+            daemon=True,
+        ).start()
+
+    def _on_mute(self, _button):
+        if not self._default:
+            return
+        current = next(
+            (d for d in self._devices if d["name"] == self._default), None
+        )
+        muted = current["mute"] if current else False
+        threading.Thread(
+            target=set_mute,
+            args=(self.kind, self._default, not muted),
+            daemon=True,
+        ).start()
+        self.window.schedule_refresh()
+
+    def _on_row_activated(self, _listbox, row):
+        device = getattr(row, "device", None)
+        if not device or device["name"] == self._default:
+            return
+        threading.Thread(
+            target=self._switch_device,
+            args=(device["name"],),
+            daemon=True,
+        ).start()
+
+    def _switch_device(self, name):
+        set_default(self.kind, name)
+        GLib.idle_add(self.window.refresh)
+
+
+class AudioWindow(Gtk.Window):
+    def __init__(self, app):
+        super().__init__(type=Gtk.WindowType.TOPLEVEL)
+        self.app = app
+        self._busy = False
+        self._poll_id = None
+        self._retry_id = None
+        self._scale_retry = {}
+
+        self.set_title("Звук")
+        self.set_decorated(False)
+        self.set_resizable(False)
+        self.set_skip_taskbar_hint(True)
+        self.set_skip_pager_hint(True)
+        self.set_type_hint(Gdk.WindowTypeHint.DIALOG)
+        self.set_size_request(400, -1)
+
+        screen = self.get_screen()
+        visual = screen.get_rgba_visual()
+        if visual is not None:
+            self.set_visual(visual)
+        self.set_app_paintable(True)
+
+        GtkLayerShell.init_for_window(self)
+        GtkLayerShell.set_namespace(self, "audio-popup")
+        GtkLayerShell.set_layer(self, GtkLayerShell.Layer.OVERLAY)
+        GtkLayerShell.set_exclusive_zone(self, -1)
+        GtkLayerShell.set_keyboard_mode(self, GtkLayerShell.KeyboardMode.EXCLUSIVE)
+        GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.TOP, True)
+        GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.RIGHT, True)
+        GtkLayerShell.set_margin(self, GtkLayerShell.Edge.TOP, TOP_MARGIN)
+        GtkLayerShell.set_margin(self, GtkLayerShell.Edge.RIGHT, 8)
+
+        self.connect("focus-out-event", self._on_focus_out)
+        self.connect("destroy", self._on_destroy)
+        self.connect("key-press-event", self._on_window_key)
+
+        self._build_ui()
+        self.refresh()
+
+        self._poll_id = GLib.timeout_add_seconds(POLL_SECONDS, self._on_poll)
+
+        if TEST_MODE:
+            GLib.timeout_add(900, app.quit)
+
+    # ------------------------------------------------------------------ UI
+    def _build_ui(self):
+        panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        panel.get_style_context().add_class("panel")
+
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        header.get_style_context().add_class("header")
+        icon = Gtk.Label(label="\U000f057e")  # nf-md-speaker
+        icon.get_style_context().add_class("title-icon")
+        title = Gtk.Label(label="Звук", xalign=0)
+        title.get_style_context().add_class("title")
+        header.pack_start(icon, False, False, 0)
+        header.pack_start(title, False, False, 0)
+
+        self.output_section = VolumeSection(self, "sinks", "Вывод", "\uf028")
+        self.input_section = VolumeSection(self, "sources", "Микрофон", "\uf130")
+
+        footer = Gtk.Label(
+            label="Клик по устройству — выбрать · Esc — закрыть",
+            xalign=0,
+        )
+        footer.get_style_context().add_class("footer")
+
+        panel.pack_start(header, False, False, 0)
+        panel.pack_start(self.output_section, False, False, 0)
+        panel.pack_start(self.input_section, False, False, 0)
+        panel.pack_start(footer, False, False, 0)
+        self.add(panel)
+
+    # -------------------------------------------------------------- данные
+    def refresh(self):
+        if self._busy:
+            return
+        self._busy = True
+        threading.Thread(target=self._gather, daemon=True).start()
+
+    def _gather(self):
+        data = {
+            "sinks": load_devices("sinks"),
+            "sources": load_devices("sources"),
+            "default_sink": get_default("sinks"),
+            "default_source": get_default("sources"),
+        }
+        GLib.idle_add(self._apply, data)
+
+    def _apply(self, data):
+        self._busy = False
+        if not self.get_realized():
+            return
+        self.output_section.apply(data["sinks"], data["default_sink"])
+        self.input_section.apply(data["sources"], data["default_source"])
+
+    def schedule_refresh(self, delay_ms=150):
+        if self._retry_id is not None:
+            return
+        self._retry_id = GLib.timeout_add(delay_ms, self._do_scheduled_refresh)
+
+    def _do_scheduled_refresh(self):
+        self._retry_id = None
+        self.refresh()
+        return False
+
+    def schedule_volume_apply(self, section, value):
+        """Во время перетаскивания ползунка применяем значение с задержкой."""
+        key = id(section)
+        if key in self._scale_retry:
+            return
+        self._scale_retry[key] = GLib.timeout_add(
+            70, self._do_scheduled_volume, section, value
+        )
+
+    def _do_scheduled_volume(self, section, value):
+        self._scale_retry.pop(id(section), None)
+        if section._dragging:
+            threading.Thread(
+                target=set_volume,
+                args=(section.kind, section._default, int(section.scale.get_value())),
+                daemon=True,
+            ).start()
+        return False
+
+    def _on_poll(self):
+        if self.get_visible() and not self._busy:
+            if not (self.output_section._dragging or self.input_section._dragging):
+                self.refresh()
+        return True
+
+    # ------------------------------------------------------------ клавиши
+    def _on_window_key(self, _widget, event):
+        if event.keyval == Gdk.KEY_Escape:
+            self.destroy()
+            return True
+        return False
+
+    def _on_focus_out(self, _widget, _event):
+        GLib.timeout_add(120, self._maybe_close_on_focus_out)
+        return False
+
+    def _maybe_close_on_focus_out(self):
+        if not self.is_active():
+            self.destroy()
+        return False
+
+    # ------------------------------------------------------------- жизнь
+    def _on_destroy(self, _widget):
+        if self._poll_id is not None:
+            GLib.source_remove(self._poll_id)
+            self._poll_id = None
+        if self._retry_id is not None:
+            GLib.source_remove(self._retry_id)
+            self._retry_id = None
+        for source in self._scale_retry.values():
+            GLib.source_remove(source)
+        self._scale_retry.clear()
+        self.app.window = None
+        GLib.idle_add(self.app.quit)
+
+
+class AudioApp(Gtk.Application):
+    def __init__(self):
+        super().__init__(
+            application_id=APP_ID,
+            flags=Gio.ApplicationFlags.FLAGS_NONE,
+        )
+        self.window = None
+
+    def do_activate(self):
+        load_css()
+        if self.window is None:
+            self.window = AudioWindow(self)
+            self.add_window(self.window)
+        self.window.show_all()
+        self.window.present()
+
+
+def main():
+    app = AudioApp()
+    return app.run(sys.argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

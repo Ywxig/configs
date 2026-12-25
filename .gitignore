@@ -35,3 +35,9 @@ libresprite/
 inkscape/
 audacity/
 uv/
+
+# Обои и крупные медиа — храним локально, не в git
+wallpaper/
+
+# Локальные кэши IDE
+.qodo/

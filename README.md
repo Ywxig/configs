@@ -3,7 +3,7 @@
 # 🗺️ Arch Rice — niri + waybar
 
 Конфиги Arch Linux на композиторе **niri** (scrollable-tiling Wayland) с панелью **waybar**,
-лаунчером **fuzzel** и терминалом **kitty**. Репозиторий лежит прямо в `~/.config`.
+лаунчером **fuzzel** и терминалом **kitty**. Репозиторий лежит в `~/.dotfiles` и разворачивается в `~/.config` и `~/` через GNU stow: `stow --target="$HOME" zsh waybar niri kitty mako cava fastfetch fuzzel gtklock alacritty`.
 
 ## 📸 Скриншоты
 
